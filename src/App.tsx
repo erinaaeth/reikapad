@@ -32,9 +32,60 @@ import GraduationPanel from './components/GraduationPanel';
 
 type Tab = 'configs' | 'launch' | 'trade' | 'graduation';
 
-function getInjectedProvider(): EIP1193Provider | null {
-  const eth = (window as unknown as { ethereum?: EIP1193Provider }).ethereum;
-  return eth ?? null;
+type InjectedProvider = EIP1193Provider & {
+  isMetaMask?: boolean;
+  isBitKeep?: boolean;
+  providers?: InjectedProvider[];
+};
+
+interface ProviderOption {
+  id: string;
+  name: string;
+  provider: InjectedProvider;
+}
+
+interface EIP6963ProviderDetail {
+  info: { uuid: string; name: string; icon: string; rdns: string };
+  provider: InjectedProvider;
+}
+
+function providerName(p: InjectedProvider, fallback: string): string {
+  if (p.isBitKeep) return 'Bitget Wallet';
+  if (p.isMetaMask) return 'MetaMask';
+  return fallback;
+}
+
+function discoverProviders(): Promise<ProviderOption[]> {
+  return new Promise((resolve) => {
+    const found = new Map<string, ProviderOption>();
+    const add = (id: string, name: string, p: InjectedProvider) => {
+      if ([...found.values()].some((o) => o.provider === p)) return;
+      found.set(id, { id, name, provider: p });
+    };
+    const onAnnounce = (event: Event) => {
+      const detail = (event as CustomEvent<EIP6963ProviderDetail>).detail;
+      if (!detail?.info?.uuid || !detail.provider) return;
+      add(detail.info.uuid, detail.info.name, detail.provider);
+    };
+    window.addEventListener('eip6963:announceProvider', onAnnounce);
+    window.dispatchEvent(new Event('eip6963:requestProvider'));
+    window.setTimeout(() => {
+      window.removeEventListener('eip6963:announceProvider', onAnnounce);
+      const eth = (window as unknown as { ethereum?: InjectedProvider }).ethereum;
+      if (eth) {
+        if (Array.isArray(eth.providers) && eth.providers.length > 0) {
+          eth.providers.forEach((p, i) => {
+            add(`legacy-${i}`, providerName(p, `Wallet ${i + 1}`), p);
+          });
+        } else {
+          add('legacy', providerName(eth, 'Injected wallet'), eth);
+        }
+      }
+      const bitkeep = (window as unknown as { bitkeep?: { ethereum?: InjectedProvider } }).bitkeep?.ethereum;
+      if (bitkeep) add('bitkeep', 'Bitget Wallet', bitkeep);
+      resolve([...found.values()]);
+    }, 400);
+  });
 }
 
 export default function App() {
@@ -49,6 +100,9 @@ export default function App() {
 
   const [account, setAccount] = useState<Address | null>(null);
   const [walletClient, setWalletClient] = useState<WalletClient | null>(null);
+  const [provider, setProvider] = useState<InjectedProvider | null>(null);
+  const [providers, setProviders] = useState<ProviderOption[]>([]);
+  const [discovering, setDiscovering] = useState(true);
   const [chainId, setChainId] = useState<number | null>(null);
   const [connectError, setConnectError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('configs');
@@ -75,22 +129,28 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function connect() {
+  useEffect(() => {
+    let active = true;
+    void discoverProviders().then((options) => {
+      if (!active) return;
+      setProviders(options);
+      setDiscovering(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function connect(option: ProviderOption) {
     setConnectError(null);
-    const provider = getInjectedProvider();
-    if (!provider) {
-      setConnectError(
-        'No injected wallet found. Install MetaMask (or another injected wallet) and reload the page.',
-      );
-      return;
-    }
     try {
       const wc = createWalletClient({
         chain: GIWA_SEPOLIA,
-        transport: custom(provider),
+        transport: custom(option.provider),
       });
       const [address] = await wc.requestAddresses();
       const id = await wc.getChainId();
+      setProvider(option.provider);
       setWalletClient(wc);
       setAccount(address);
       setChainId(id);
@@ -124,7 +184,6 @@ export default function App() {
   }
 
   useEffect(() => {
-    const provider = getInjectedProvider();
     if (!provider) return;
     const onAccounts = (accounts: unknown) => {
       const list = accounts as Address[];
@@ -140,7 +199,7 @@ export default function App() {
       provider.removeListener?.('accountsChanged', onAccounts);
       provider.removeListener?.('chainChanged', onChain);
     };
-  }, []);
+  }, [provider]);
 
   const onWrongChain = account !== null && chainId !== GIWA_CHAIN_ID;
   const connected = account !== null && walletClient !== null;
@@ -192,6 +251,8 @@ export default function App() {
               onClick={() => {
                 setAccount(null);
                 setWalletClient(null);
+                setProvider(null);
+                setChainId(null);
               }}
             >
               Disconnect
@@ -199,13 +260,25 @@ export default function App() {
           </div>
         ) : (
           <div>
-            <button type="button" className="primary" onClick={() => void connect()}>
-              Connect wallet
-            </button>{' '}
-            <span className="muted">
-              Injected wallet only (MetaMask etc.). No wallet, keys or seeds
-              are ever created here.
-            </span>
+            {discovering ? (
+              <span className="muted">Looking for injected wallets…</span>
+            ) : providers.length > 0 ? (
+              providers.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  className="primary"
+                  onClick={() => void connect(option)}
+                >
+                  Connect {option.name}
+                </button>
+              ))
+            ) : (
+              <p className="muted">
+                No injected wallet found. Install Bitget Wallet or MetaMask and
+                reload the page.
+              </p>
+            )}
           </div>
         )}
         {connectError && <p className="err">{connectError}</p>}
